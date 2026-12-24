@@ -44,6 +44,8 @@ function setHealth(ready) {
   $('#top-status').textContent = ready ? '运行正常' : '配置待完成';
   $('.top-live').classList.toggle('warning', !ready);
   $('#setup-notice').classList.toggle('hidden', ready);
+  $('#login-open').disabled = !appStatus.adminEnabled;
+  $('#login-open').title = appStatus.adminEnabled ? '' : '请先在服务端设置 ADMIN_PASSWORD';
   if (ready) {
     $('#notice-title').textContent = '中转服务已就绪';
     $('#notice-text').textContent = '服务配置完整。将 Base URL 和中转密钥填入你的 OpenAI 兼容 App 即可使用。';
@@ -191,7 +193,12 @@ async function loadLogs() {
   catch (error) { if (error.status === 401) expireSession(); else notify(error.message, 'error'); }
 }
 function expireSession() {
-  csrf.token = ''; setLoggedIn(false); renderActivity([]); notify('登录状态已过期，请重新登录。', 'error');
+  csrf.token = ''; setLoggedIn(false); renderActivity([]);
+  $('#stat-requests').textContent = '—'; $('#stat-errors').textContent = '—';
+  $$('.page').forEach((section) => section.classList.toggle('active', section.id === 'page-overview'));
+  $$('.nav-item').forEach((button) => button.classList.toggle('active', button.dataset.page === 'overview'));
+  $('#crumb-title').textContent = titles.overview;
+  notify('登录状态已过期，请重新登录。', 'error');
 }
 function splitList(value) { return value.split(',').map((item) => item.trim()).filter(Boolean); }
 async function saveSettings(section) {
@@ -213,8 +220,8 @@ async function saveSettings(section) {
     $('#upstream-key').value = ''; $('#relay-key').value = '';
     $('#upstream-key-state').textContent = result.settings.hasUpstreamApiKey ? '已配置 · 不可见' : '尚未配置';
     $('#relay-key-state').textContent = result.settings.hasRelayApiKey ? '已配置 · 不可见' : '尚未配置';
-    $('#settings-save-hint, #system-save-hint').textContent = '已安全保存至服务器';
-    $('#settings-save-hint, #system-save-hint').classList.add('saved');
+    for (const hint of [$('#settings-save-hint'), $('#system-save-hint')]) { hint.textContent = '已安全保存至服务器'; hint.classList.add('saved'); }
+    
     notify('配置已保存');
     setHealth(result.settings.hasUpstreamApiKey && result.settings.hasRelayApiKey);
     renderModels(result.settings.modelAllowlist);
@@ -237,6 +244,8 @@ async function copyText(text) {
   catch { notify('复制失败，请手动复制', 'error'); }
 }
 async function init() {
+  const hour = new Date().getHours();
+  $('#greeting').textContent = hour < 6 ? '夜深了' : hour < 12 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
   $('#today-label').textContent = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }).format(new Date());
   const base = `${location.origin}/v1`;
   $('#base-url').textContent = base;
@@ -266,7 +275,7 @@ $('#login-close').addEventListener('click', closeLogin);
 $('#login-modal').addEventListener('click', (event) => { if (event.target === $('#login-modal')) closeLogin(); });
 $('#refresh-button').addEventListener('click', async () => {
   if (csrf.token) { await loadOverview(); notify('状态已刷新'); }
-  else { try { const status = await (await fetch('/api/public/status', { cache: 'no-store' })).json(); appStatus = status; setHealth(status.status === 'ready'); notify('状态已刷新'); } catch { notify('刷新失败', 'error'); } }
+  else { try { const status = await (await fetch('/api/public/status', { cache: 'no-store' })).json(); appStatus = status; setHealth(status.status === 'ready'); $('#stat-uptime').textContent = formatUptime(status.uptimeSeconds); $('#uptime-inline').textContent = `运行 ${formatUptime(status.uptimeSeconds)}`; notify('状态已刷新'); } catch { notify('刷新失败', 'error'); } }
 });
 $('#login-form').addEventListener('submit', async (event) => {
   event.preventDefault(); $('#login-error').textContent = '';
