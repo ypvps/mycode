@@ -22,7 +22,7 @@ cp .env.example .env
 npm start
 ```
 
-打开 `http://localhost:3000/` 进入 RelayDesk 首页。登录后进入「接口与模型」管理上游和白名单，进入「系统设置」管理中转密钥、请求上限和浏览器跨域来源。管理页面保存的配置写入 `DATA_DIR/settings.json`，重启后仍生效；密钥不会再从页面读出。运行测试：`npm test`。
+服务启动时会自动加载项目根目录的 `.env`（真实环境变量优先）。打开 `http://localhost:3000/` 进入 RelayDesk 首页。登录后进入「接口与模型」管理上游和白名单，进入「系统设置」管理中转密钥、请求上限和浏览器跨域来源。管理页面保存的配置写入 `DATA_DIR/settings.json`，重启后仍生效；密钥不会再从页面读出。运行测试：`npm test`。
 
 也可以使用 Docker：
 
@@ -77,6 +77,8 @@ curl https://你的域名/v1/chat/completions \
 | `ALLOWED_ORIGINS` | 空 | 初始浏览器来源白名单；原生 App 通常无需配置 |
 | `MAX_BODY_BYTES` | `10485760` | 请求体上限，默认 10 MiB |
 | `UPSTREAM_TIMEOUT_MS` | `300000` | 上游请求最长时间，默认 5 分钟 |
+| `TRUST_PROXY` | 空 | 仅在可信反向代理后设为 `1`，登录限流改用 `X-Forwarded-For` |
+| `ENV_FILE` | `./.env` | 自定义 env 文件路径 |
 
 管理页面保存的配置优先于启动环境变量，并持久化至 `settings.json`。其中 API 密钥以明文保存在服务器本地配置文件中，文件权限会设为仅所有者可读写；请确保 `DATA_DIR` 和备份受服务器管理员保护。若需重置持久化设置，先停止服务，再删除该目录下的 `settings.json`，随后由环境变量重新初始化。
 
@@ -87,3 +89,14 @@ curl https://你的域名/v1/chat/completions \
 - 中转密钥为共享密钥，不是多用户/额度系统。若面向多位用户，请在前面接入网关，实现限流、配额、审计与密钥轮换。
 - `ALLOWED_ORIGINS` 仅添加可信网页来源；原生 App 通常不需要跨域配置。避免使用 `*`。
 - 请求记录只包含时间、路径、方法、状态码和耗时；保存在内存中，进程重启后清空，不记录请求正文、IP 或 API Key。
+## 版本记录
+
+### 1.1.0（2026-12-24）
+
+- 修复 `.env` 从未被加载的问题：按 README 用 `cp .env.example .env` 配置的 `ADMIN_PASSWORD` 等变量此前不生效，管理界面一直禁用；现启动时自动加载 `.env`（真实环境变量优先）。
+- 问候语按本地时间动态显示（此前写死「早上好」）。
+- 模型白名单加固：启用白名单时请求必须指定 `model`（含 multipart 音频接口），`/v1/models` 只返回白名单内模型。
+- 畸形 Cookie/路径不再 500；设置文件原子写入；持久化设置加载时做类型校验，坏数据不再拖垮服务。
+- 登录限流支持 `TRUST_PROXY`（反向代理后按真实 IP 计数）；会话表自动清理过期项。
+- SSE 响应加 `x-accel-buffering: no` 防代理缓冲；转发 `openai-organization`/`openai-project`/`idempotency-key` 头；客户端断开的请求也计入统计。
+- 前端：会话过期回到总览并清空统计；保存提示两个页面都更新；访客刷新同步运行时间。
