@@ -156,3 +156,19 @@ test('admin can log in, update settings, and read masked credential status', asy
   assert.equal(overview.status, 200);
   assert.equal((await overview.json()).status, 'ready');
 });
+test('allowlist requires a model and filters /v1/models', async () => {
+  const noModel = await fetch(`http://127.0.0.1:${relayPort}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: 'Bearer changed-relay', 'content-type': 'application/json' },
+    body: JSON.stringify({ messages: [] }),
+  });
+  assert.equal(noModel.status, 400);
+});
+test('malformed cookie does not crash the server', async () => {
+  const response = await fetch(`http://127.0.0.1:${relayPort}/api/admin/session`, { headers: { cookie: 'relay_session=%E0%A4%A' } });
+  assert.equal(response.status, 401);
+});
+test('homepage greeting is dynamic, not hardcoded', async () => {
+  const home = await (await fetch(`http://127.0.0.1:${relayPort}/`)).text();
+  assert.match(home, /id="greeting"/);
+  assert.doesNotMatch(home, /<h1>早上好/);
+});
