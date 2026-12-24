@@ -1,17 +1,31 @@
 import http from 'node:http';
-import { timingSafeEqual, randomBytes } from 'node:crypto';
+import { timingSafeEqual, randomBytes, createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
-import { mkdir, readFile, writeFile, chmod } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, chmod, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Load .env (README instructs `cp .env.example .env`); real environment wins.
+(function loadDotEnv() {
+  const file = process.env.ENV_FILE || path.join(ROOT, '.env');
+  let text; try { text = readFileSync(file, 'utf8'); } catch { return; }
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (!m || process.env[m[1]] !== undefined) continue;
+    let v = m[2];
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    process.env[m[1]] = v;
+  }
+})();
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT, 'data'));
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const TRUST_PROXY = ['1','true','yes'].includes(String(process.env.TRUST_PROXY || '').toLowerCase());
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const MAX_ADMIN_BODY_BYTES = 64 * 1024;
 
@@ -32,9 +46,17 @@ const metrics = { requests: 0, errors: 0, recent: [] };
 function csv(value) { return value.split(',').map((s) => s.trim()).filter(Boolean); }
 function numberEnv(key, fallback) { const n = Number(process.env[key]); return Number.isFinite(n) && n > 0 ? n : fallback; }
 function safeEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const x = Buffer.from(a); const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const x = createHash('sha256').update(a).digest();
+  const y = createHash('sha256').update(b).digest();
+  return timingSafeEqual(x, y);
+}
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (fwd) return fwd;
+  }
+  return req.socket.remoteAddress || 'unknown';
 }
 function json(res, status, data, headers = {}) {
   const body = JSON.stringify(data);
@@ -47,7 +69,10 @@ function errorJson(res, status, type, message, headers = {}) {
 function cookies(req) {
   return Object.fromEntries((req.headers.cookie || '').split(';').map((part) => {
     const index = part.indexOf('=');
-    return index < 0 ? ['', ''] : [part.slice(0, index).trim(), decodeURIComponent(part.slice(index + 1).trim())];
+    if (index < 0) return ['', ''];
+    let value = part.slice(index + 1).trim();
+    try { value = decodeURIComponent(value); } catch {}
+    return [part.slice(0, index).trim(), value];
   }).filter(([key]) => key));
 }
 function sessionFor(req) {
@@ -113,18 +138,26 @@ function getOverview() {
 }
 async function persistSettings() {
   await mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
-  await writeFile(SETTINGS_FILE, JSON.stringify(settings, null, 2), { mode: 0o600 });
+  const tmp = `${SETTINGS_FILE}.tmp-${process.pid}`;
+  await writeFile(tmp, JSON.stringify(settings, null, 2), { mode: 0o600 });
+  await rename(tmp, SETTINGS_FILE);
   await chmod(SETTINGS_FILE, 0o600).catch(() => {});
 }
 async function loadSettings() {
   try {
     const saved = JSON.parse(await readFile(SETTINGS_FILE, 'utf8'));
     if (saved && typeof saved === 'object') {
-      for (const key of ['upstreamBaseUrl', 'upstreamApiKey', 'relayApiKey', 'modelAllowlist', 'allowedOrigins', 'maxBodyBytes', 'upstreamTimeoutMs']) {
-        if (saved[key] !== undefined) settings[key] = saved[key];
+      if (typeof saved.upstreamBaseUrl === 'string') {
+        try { const u = new URL(saved.upstreamBaseUrl); if (['http:','https:'].includes(u.protocol)) settings.upstreamBaseUrl = saved.upstreamBaseUrl.replace(/\/+$/, ''); } catch {}
       }
+      for (const key of ['upstreamApiKey', 'relayApiKey']) if (typeof saved[key] === 'string') settings[key] = saved[key];
+      for (const key of ['modelAllowlist', 'allowedOrigins']) {
+        if (Array.isArray(saved[key])) settings[key] = saved[key].filter((x) => typeof x === 'string').map((x) => x.trim()).filter(Boolean);
+      }
+      if (Number.isInteger(saved.maxBodyBytes) && saved.maxBodyBytes >= 1024 && saved.maxBodyBytes <= 100*1024*1024) settings.maxBodyBytes = saved.maxBodyBytes;
+      if (Number.isInteger(saved.upstreamTimeoutMs) && saved.upstreamTimeoutMs >= 1000 && saved.upstreamTimeoutMs <= 900000) settings.upstreamTimeoutMs = saved.upstreamTimeoutMs;
     }
-  } catch (error) {
+      } catch (error) {
     if (error.code !== 'ENOENT') console.error('Could not load saved settings:', error.message);
   }
 }
@@ -139,12 +172,18 @@ function validateSettings(input) {
   if (!Array.isArray(input.allowedOrigins) || input.allowedOrigins.length > 50 || input.allowedOrigins.some((x) => typeof x !== 'string' || x.length > 300)) throw new Error('跨域来源格式不正确。');
   const maxBodyBytes = Number(input.maxBodyBytes);
   const upstreamTimeoutMs = Number(input.upstreamTimeoutMs);
+  const allowedOrigins = [...new Set(input.allowedOrigins.map((x) => x.trim().replace(/\/+$/, '')).filter(Boolean))];
+  for (const origin of allowedOrigins) {
+    if (origin === '*') continue;
+    let u; try { u = new URL(origin); } catch { throw new Error(`跨域来源格式不正确：${origin}`); }
+    if (!['http:','https:'].includes(u.protocol) || u.pathname !== '/' || u.search || u.hash) throw new Error(`跨域来源须为纯域名来源：${origin}`);
+  }
   if (!Number.isInteger(maxBodyBytes) || maxBodyBytes < 1024 || maxBodyBytes > 100 * 1024 * 1024) throw new Error('请求体限制须在 1 KiB 到 100 MiB 之间。');
   if (!Number.isInteger(upstreamTimeoutMs) || upstreamTimeoutMs < 1000 || upstreamTimeoutMs > 900_000) throw new Error('上游超时须在 1 秒到 15 分钟之间。');
   return {
     upstreamBaseUrl: input.upstreamBaseUrl.replace(/\/+$/, ''),
-    modelAllowlist: input.modelAllowlist.map((x) => x.trim()).filter(Boolean),
-    allowedOrigins: input.allowedOrigins.map((x) => x.trim()).filter(Boolean),
+    modelAllowlist: [...new Set(input.modelAllowlist.map((x) => x.trim()).filter(Boolean))],
+    allowedOrigins,
     maxBodyBytes,
     upstreamTimeoutMs,
   };
@@ -167,7 +206,8 @@ function adminCookie(req, value, maxAge) {
 }
 function addRequestMetric(req, res, started) {
   if (!new URL(req.url, 'http://relay.local').pathname.startsWith('/v1/')) return;
-  res.once('finish', () => {
+  let counted = false;
+  const count = () => { if (counted) return; counted = true;
     metrics.requests += 1;
     if (res.statusCode >= 400) metrics.errors += 1;
     metrics.recent.unshift({
@@ -178,8 +218,10 @@ function addRequestMetric(req, res, started) {
       durationMs: Date.now() - started,
     });
     metrics.recent.length = Math.min(metrics.recent.length, 100);
-  });
-}
+  };
+  res.once('finish', count);
+  res.once('close', count);
+  }
 
 const ROUTES = new Map([
   ['/v1/models', new Set(['GET'])],
@@ -202,7 +244,7 @@ async function handleAdminApi(req, res, url) {
 
   if (url.pathname === '/api/admin/login' && req.method === 'POST') {
     if (!ADMIN_PASSWORD) return errorJson(res, 503, 'configuration_error', '管理员登录未启用，请在服务端设置 ADMIN_PASSWORD。');
-    const ip = req.socket.remoteAddress || 'unknown';
+    const ip = clientIp(req);
     const attempts = loginAttempts.get(ip) || { count: 0, resetAt: Date.now() + 15 * 60 * 1000 };
     if (attempts.resetAt < Date.now()) { attempts.count = 0; attempts.resetAt = Date.now() + 15 * 60 * 1000; }
     if (attempts.count >= 8) return errorJson(res, 429, 'rate_limit_error', '登录尝试过多，请稍后再试。', { 'retry-after': String(Math.max(1, Math.ceil((attempts.resetAt - Date.now()) / 1000))) });
@@ -215,6 +257,8 @@ async function handleAdminApi(req, res, url) {
     loginAttempts.delete(ip);
     const id = randomBytes(32).toString('base64url');
     const csrf = randomBytes(24).toString('base64url');
+    for (const [k, v] of sessions) if (v.expiresAt < Date.now()) sessions.delete(k);
+    if (sessions.size >= 100) sessions.delete(sessions.keys().next().value);
     sessions.set(id, { csrf, expiresAt: Date.now() + SESSION_TTL_MS });
     return json(res, 200, { csrfToken: csrf }, { 'set-cookie': adminCookie(req, id, SESSION_TTL_MS / 1000) });
   }
@@ -266,7 +310,7 @@ async function handleAdminApi(req, res, url) {
       const timer = setTimeout(() => controller.abort(), Math.min(settings.upstreamTimeoutMs, 15_000));
       try {
         const response = await fetch(target, { headers: { authorization: `Bearer ${settings.upstreamApiKey}` }, signal: controller.signal });
-        const text = await response.text();
+        const text = (await response.text()).slice(0, 1024 * 1024);
         let modelCount = null;
         try { modelCount = JSON.parse(text)?.data?.length ?? null; } catch {}
         if (!response.ok) return errorJson(res, 502, 'upstream_error', `上游返回 HTTP ${response.status}。`);
@@ -296,9 +340,13 @@ async function handleRelay(req, res, url, cors) {
   try { if (req.method !== 'GET') body = await readRawBody(req); }
   catch (error) { return errorJson(res, error.status || 400, 'invalid_request_error', error.status === 413 ? '请求体超过设置的大小上限。' : '无法读取请求体。', cors); }
 
-  if (settings.modelAllowlist.length && url.pathname !== '/v1/models' && body.length) {
+  if (settings.modelAllowlist.length && url.pathname !== '/v1/models') {
     let model;
     try { model = JSON.parse(body.toString('utf8'))?.model; } catch {}
+    if (!model && String(req.headers['content-type'] || '').includes('multipart/form-data')) {
+      model = body.toString('latin1').match(/name="model"\r?\n\r?\n([^\r\n]+)/)?.[1]?.trim();
+    }
+    if (!model) return errorJson(res, 400, 'invalid_request_error', '已启用模型白名单，请求必须指定 model。', cors);
     if (model && !settings.modelAllowlist.includes(model)) return errorJson(res, 403, 'model_not_allowed', `模型 ${model} 未在白名单中启用。`, cors);
   }
 
@@ -306,7 +354,7 @@ async function handleRelay(req, res, url, cors) {
   const routePath = basePath.endsWith('/v1') ? url.pathname.slice(3) : url.pathname;
   const target = `${settings.upstreamBaseUrl}${routePath}${url.search}`;
   const headers = new Headers({ authorization: `Bearer ${settings.upstreamApiKey}` });
-  for (const name of ['content-type', 'accept', 'openai-beta']) if (req.headers[name]) headers.set(name, req.headers[name]);
+  for (const name of ['content-type', 'accept', 'openai-beta', 'openai-organization', 'openai-project', 'idempotency-key']) if (req.headers[name]) headers.set(name, req.headers[name]);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Upstream timeout')), settings.upstreamTimeoutMs);
   res.on('close', () => { if (!res.writableEnded) controller.abort(new Error('Client disconnected')); });
@@ -316,6 +364,14 @@ async function handleRelay(req, res, url, cors) {
     const responseHeaders = { ...cors };
     for (const name of ['content-type', 'cache-control', 'x-request-id', 'openai-processing-ms', 'retry-after']) {
       const value = upstream.headers.get(name); if (value) responseHeaders[name] = value;
+    }
+    const contentType = upstream.headers.get('content-type') || '';
+    if (contentType.includes('text/event-stream')) { responseHeaders['cache-control'] = 'no-cache'; responseHeaders['x-accel-buffering'] = 'no'; }
+    if (url.pathname === '/v1/models' && settings.modelAllowlist.length && upstream.ok && contentType.includes('application/json')) {
+      const data = await upstream.json().catch(() => null);
+      clearTimeout(timer);
+      if (data && Array.isArray(data.data)) data.data = data.data.filter((m) => settings.modelAllowlist.includes(m?.id));
+      return json(res, upstream.status, data ?? { object: 'list', data: [] }, cors);
     }
     res.writeHead(upstream.status, responseHeaders);
     if (!upstream.body) { clearTimeout(timer); return res.end(); }
@@ -332,7 +388,8 @@ async function handleRelay(req, res, url, cors) {
 
 const MIME_TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 async function serveStatic(req, res, pathname) {
-  const relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+  let decoded = pathname; try { decoded = decodeURIComponent(pathname); } catch { return errorJson(res, 400, 'invalid_request_error', '路径格式不正确。'); }
+  const relative = pathname === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
   const target = path.resolve(PUBLIC_DIR, relative);
   if (!target.startsWith(`${PUBLIC_DIR}${path.sep}`) && target !== path.join(PUBLIC_DIR, 'index.html')) return errorJson(res, 404, 'not_found', '页面不存在。');
   try {
